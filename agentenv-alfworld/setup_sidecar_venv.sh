@@ -72,6 +72,20 @@ fi
 pip install "${TEXTWORLD_SRC}[pddl]"
 
 pip install -e "$HERE"
+# exceptiongroup: anyio (a transitive dep of fastapi/uvicorn, pulled in by
+# the -e install above) requires it on python<3.11 via an environment
+# marker, but pip reported it "already satisfied" here from the opencv/
+# python module chain's auto-loaded ipykernel (whose site-packages bundles
+# its own exceptiongroup) being on sys.path during this script's install --
+# never actually installed into this venv itself. rl-finetune.sh
+# deliberately loads NO modules when launching the sidecar at runtime (a
+# `module load opencv` there leaked Lmod env changes into the later verl
+# invocation and broke its own scipy/transformers import -- see that
+# script's own comment), so that module-provided copy isn't on sys.path at
+# runtime either, and `import exceptiongroup` failed for real (confirmed on
+# Rocky: ModuleNotFoundError at sidecar startup). Installed explicitly here
+# instead of relying on the module's incidental, install-time-only presence.
+pip install exceptiongroup
 
 mkdir -p "$ALFWORLD_DATA"
 alfworld-download
