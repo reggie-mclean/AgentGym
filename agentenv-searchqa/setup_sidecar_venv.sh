@@ -87,11 +87,21 @@ PIP="$VENV_DIR/bin/pip"
 # pyarrow_noinstall sdist) trying to satisfy datasets' own pyarrow
 # requirement. pyarrow instead comes from the loaded arrow/18.1.0 module's
 # own site-packages (confirmed on sys.path for both the module's python and
-# this venv's). Every other datasets runtime dep (requests, pandas, xxhash,
-# fsspec[http], dill, multiprocess, aiohttp, huggingface_hub, ...) was
-# already pulled in by transformers/torch above or an earlier run of this
-# script -- confirmed via a diagnostic job that installed datasets==3.6.0
-# --no-deps directly into this venv and imported it cleanly.
+# this venv's).
+#
+# dill/pandas/requests/xxhash/multiprocess: datasets' other real runtime
+# deps, installed explicitly via the wheelhouse rather than assumed. An
+# earlier version of this script relied on them being pulled in transitively
+# by transformers/torch above -- true on the original (Vulcan) diagnostic
+# job, but NOT a real guarantee: a later run on a different Alliance cluster
+# (Rocky, same wheelhouse family but independently resolving a different
+# transformers patch version -- backtracked to 5.3.0 there vs. whatever
+# version the original diagnostic happened to land on) hit
+# `ModuleNotFoundError: No module named 'multiprocess'` at the import check
+# below, proving the transitive pull isn't reliable across clusters/wheelhouse
+# drift. huggingface_hub and fsspec are left out here -- confirmed on both
+# clusters' logs as genuinely pulled in by transformers/torch above.
+"$PIP" install --no-index dill pandas requests xxhash multiprocess
 env -u PIP_CONFIG_FILE "$PIP" install --no-deps --index-url https://pypi.org/simple/ datasets==3.6.0
 
 # faiss comes from the loaded faiss/1.8.0 module (see header comment) -- NOT
