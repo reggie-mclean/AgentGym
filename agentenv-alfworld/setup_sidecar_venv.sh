@@ -87,6 +87,43 @@ pip install -e "$HERE"
 # instead of relying on the module's incidental, install-time-only presence.
 pip install exceptiongroup
 
+# Stub cv2: alfworld's real `alfworld.agents.environment.__init__` unconditionally
+# imports alfred_thor_env.py, which does `import cv2` at module level, even
+# though this repo only ever requests world_type "Text" (TextWorld-only,
+# never THOR/vision) and so never actually calls into cv2. Real OpenCV has
+# no Python-3.10 build available via this cluster's `opencv` module (3.11+
+# only) or a quick wheel from PyPI (only a slow from-source sdist build for
+# this glibc/platform) -- and rl-finetune.sh deliberately loads no modules
+# when launching the sidecar at runtime (a `module load opencv` there leaked
+# Lmod env changes into the later verl invocation and broke its own
+# scipy/transformers import), so there's no real cv2 available at runtime
+# either way. This was previously done by hand directly into Vulcan's venv
+# (confirmed, not guessed: found this exact file already sitting in that
+# venv's site-packages, never captured here) -- a fresh venv on another
+# cluster (confirmed missing on Rocky: ModuleNotFoundError: No module named
+# 'cv2' at sidecar startup) had no such stub. Written as a real step now
+# instead of relying on manual, out-of-band venv state.
+cat > "$VENV_DIR/lib/python3.10/site-packages/cv2.py" <<'EOF'
+"""Minimal stub so alfworld's dead THOR/vision import chain succeeds.
+
+AlfWorld's real `alfworld.agents.environment.__init__` unconditionally imports
+`alfred_thor_env.py`, which does `import cv2` at module level, even when only
+the "Text" (TextWorld-only) world_type is ever used -- this repo never calls
+any cv2 function. Real OpenCV has no Python-3.10 build available via this
+cluster's `opencv` module (3.11+ only) or a quick wheel from PyPI (only a slow
+from-source sdist build for this glibc/platform), so this stub exists purely
+to satisfy the import. If anything ever actually calls into this module, it
+will raise AttributeError immediately and loudly -- not silently misbehave.
+"""
+
+def __getattr__(name):
+    raise AttributeError(
+        f"cv2.{name}: this is a stub cv2 module (no real OpenCV installed in "
+        "this venv) -- AlfWorld's Text world_type should never actually call "
+        "into cv2. If you see this, something unexpectedly needs vision/THOR support."
+    )
+EOF
+
 mkdir -p "$ALFWORLD_DATA"
 alfworld-download
 
