@@ -1,4 +1,5 @@
 import json
+import threading
 import warnings
 from typing import List
 
@@ -157,7 +158,25 @@ class DenseRetriever(BaseRetriever):
     def __init__(self, config):
         super().__init__(config)
         self.index = faiss.read_index(self.index_path)
-                
+
+        # Serializes every self.index.search() call below. faiss.GpuIndex's
+        # temp-memory allocator (StandardGpuResources' StackDeviceMemory) is
+        # a strict LIFO stack and assumes single-threaded access -- the
+        # FastAPI sidecar dispatches many concurrent /step requests, each
+        # calling into this one shared retriever instance, and concurrent
+        # unsynchronized index.search() calls corrupt that stack. Confirmed
+        # (not guessed): "Faiss assertion 'p + size == head_' failed in
+        # void faiss::gpu::StackDeviceMemory::Stack::returnAlloc(...)" --
+        # a fatal C++ assert that aborts (core dumps) the whole process,
+        # hit on Rocky under ~256-way concurrent episode creation (one
+        # physical GPU -> one StandardGpuResources instance -> maximum
+        # contention). Likely latent even on a multi-GPU sidecar (each
+        # faiss.index_cpu_to_all_gpus shard still gets concurrent callers
+        # whenever more episodes than GPUs are in flight at once, which is
+        # the normal case here) -- just less probable with more shards to
+        # spread the races across, not actually safe.
+        self._search_lock = threading.Lock()
+
         if config.faiss_gpu:
             print("Force GPU mode enabled - attempting to load to GPU regardless of memory constraints.")
             co = faiss.GpuMultipleClonerOptions()
@@ -182,7 +201,8 @@ class DenseRetriever(BaseRetriever):
         if num is None:
             num = self.topk
         query_emb = self.encoder.encode(query)
-        scores, idxs = self.index.search(query_emb, k=num)
+        with self._search_lock:
+            scores, idxs = self.index.search(query_emb, k=num)
         idxs = idxs[0]
         scores = scores[0]
         results = load_docs(self.corpus, idxs)
@@ -202,7 +222,8 @@ class DenseRetriever(BaseRetriever):
         for start_idx in tqdm(range(0, len(query_list), self.batch_size), desc='Retrieval process: '):
             query_batch = query_list[start_idx:start_idx + self.batch_size]
             batch_emb = self.encoder.encode(query_batch)
-            batch_scores, batch_idxs = self.index.search(batch_emb, k=num)
+            with self._search_lock:
+                batch_scores, batch_idxs = self.index.search(batch_emb, k=num)
             batch_scores = batch_scores.tolist()
             batch_idxs = batch_idxs.tolist()
 
