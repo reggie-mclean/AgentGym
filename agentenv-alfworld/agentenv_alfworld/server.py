@@ -15,6 +15,12 @@ async def create():
     return server.create()
 
 
+@app.post("/release")
+async def release(id: int):
+    server.release(id)
+    return "ok"
+
+
 @app.post("/step")
 async def step(body: StepRequestBody):
     return server.step(body.id, body.action)

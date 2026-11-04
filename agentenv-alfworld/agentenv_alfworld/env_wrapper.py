@@ -25,7 +25,32 @@ class ALFWorld_Wrapper:
         self.env_init = {}  # dict[id, env_item]
         self.info = {}  # dict[id, env_info]
         self.games = []  # list[game_file]
+        # Free-list of idx slots whose SingleAlfredTWEnv is reusable:
+        # reset() already proves a slot's env object can be handed a
+        # DIFFERENT game and reloaded (self.env[idx].game_files = [...];
+        # init_env() again) -- but create() used to always allocate a brand
+        # new idx and NEVER free one, and no /close route even exists
+        # upstream (only __del__ at process teardown), so every one of the
+        # ~20960 episodes in a full avg@8-binning pass permanently
+        # accumulated its own live TextWorld env for the sidecar's entire
+        # lifetime. Confirmed as the actual root cause of job 1993216
+        # OOM-killing after 3h40m despite a healthy ~0.2% error rate --
+        # memory grew unboundedly with total episode COUNT, not peak
+        # concurrency. Same lesson, same fix shape as this session's
+        # WebShop sidecar (webshop_server/server.py's WebshopPool).
+        self.free = []  # list[id] -- idx slots with a built env.env[idx], no live episode
         self._lock = threading.Lock()
+        # Serializes reset()'s init_env() call (TextWorld parsing/compiling a
+        # specific .tw-pddl game file -- confirmed to be the actual
+        # bottleneck, not create()) across concurrent requests. Letting N
+        # threads race to do this CPU-bound work in parallel makes each
+        # individual call slower (GIL contention), not faster -- exactly the
+        # lesson from this session's WebShop sidecar fix (see
+        # webshop_server/server.py's WebshopPool._build_lock docstring):
+        # ~89% of samples timed out at a 2620-row/8-sample avg@8 scale
+        # before this fix (job 1972731, cancelled), vs. zero timeouts at the
+        # ~12-row smoke-test scale this bug never showed up at.
+        self._reset_lock = threading.Lock()
         
         train_games_root = os.path.join(
             os.environ["ALFWORLD_DATA"], "json_2.1.1", "train"
@@ -73,10 +98,22 @@ class ALFWorld_Wrapper:
 
     def create(self):
         try:
-            # TODO extend to other kinds of environments
             with self._lock:
+                if self.free:
+                    idx = self.free.pop()
+                    self.info[idx] = {"done": False, "reward": 0, "deleted": False}
+                    return {"id": idx}
+                # TODO extend to other kinds of environments
                 idx = self._max_id
                 self._max_id += 1
+            # NOT behind _reset_lock: SingleAlfredTWEnv.__init__ only reads
+            # two small static text files shared across every game (the
+            # PDDL domain + grammar, via get_game_logic()) -- genuinely
+            # cheap, confirmed by reading alfworld's own source. Forcing it
+            # to queue behind reset()'s much slower init_env() calls was
+            # itself the bug: it made create_episode's own (shorter, 30s)
+            # client timeout fail while waiting in that queue, even though
+            # create()'s own work was never the bottleneck.
             self.env[idx] = SingleAlfredTWEnv(self.config)
             self.info[idx] = {"done": False, "reward": 0, "deleted": False}
             print(f"-------Env {idx} created--------")
@@ -85,7 +122,21 @@ class ALFWorld_Wrapper:
         except Exception as e:
             payload = {"error": f"{e}"}
         return payload
-    
+
+    def release(self, idx: int) -> None:
+        """Return idx to the reuse pool (NOT close/delete it).
+
+        The underlying SingleAlfredTWEnv is reusable across episodes --
+        reset() already proves this by swapping game_files and re-running
+        init_env() on the SAME object. Called from the agent loop's
+        `finally` block (see envs/alfworld.py's close_episode, which now
+        hits this instead of being a no-op) so slots go back into rotation
+        instead of accumulating forever.
+        """
+        with self._lock:
+            if idx in self.env:
+                self.free.append(idx)
+
     def __del__(self):
         for idx in self.ls:
             self.env_init[idx].close()
@@ -116,7 +167,13 @@ class ALFWorld_Wrapper:
             self._check_id(idx, True)
             self.env[idx].game_files = [self.games[game]]
             self.env[idx].num_games = 1
-            self.env_init[idx] = self.env[idx].init_env(batch_size=1)
+            # init_env() is TextWorld parsing/compiling this specific
+            # .tw-pddl game file -- the actual bottleneck (confirmed: this
+            # is what every timed-out reset_episode call was blocked on).
+            # Serialize it so concurrent requests queue instead of racing
+            # for the GIL, which only makes each one slower.
+            with self._reset_lock:
+                self.env_init[idx] = self.env[idx].init_env(batch_size=1)
             ob, info = self.env_init[idx].reset()
             ob = "\n".join(ob[0].split("\n\n")[1:])
             available_actions = info.get("admissible_commands", [[]])[0]
@@ -171,7 +228,12 @@ class ALFWorld_Wrapper:
             raise NameError(f"The task with environment {idx} has finished.")
 
 
-os.environ["ALFWORLD_DATA"] = os.path.expanduser("~/.cache/alfworld")
+# Patched from upstream: the original unconditionally overwrote ALFWORLD_DATA
+# to ~/.cache/alfworld here, clobbering whatever the launching shell set
+# beforehand. On this cluster $HOME has only a 50GB quota and job I/O must go
+# to $SCRATCH (see setup_sidecar_venv.sh), so this now only supplies that
+# path as a fallback default, not an override.
+os.environ.setdefault("ALFWORLD_DATA", os.path.expanduser("~/.cache/alfworld"))
 server = ALFWorld_Wrapper(
     data_path=os.environ["ALFWORLD_DATA"],
     config_path=os.path.join(

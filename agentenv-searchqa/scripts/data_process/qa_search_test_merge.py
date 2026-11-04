@@ -74,6 +74,7 @@ if __name__ == '__main__':
                 example['question'] = example['question'].strip()
                 if example['question'][-1] != '?':
                     example['question'] += '?'
+                raw_question = example['question']
                 question = make_prefix(example, template_type=args.template_type)
                 solution = {
                     "target": example['golden_answers'],
@@ -85,6 +86,14 @@ if __name__ == '__main__':
                         "role": "user",
                         "content": question,
                     }],
+                    # Raw question text, not the wrapped prompt above:
+                    # agentenv_searchqa/env_wrapper.py's own observation()
+                    # reads queries/{train,test}.parquet rows via
+                    # self.env[env_idx]["question"] expecting the bare
+                    # question (it builds its own <think>/<search>/<answer>
+                    # prompt server-side) -- confirmed via the real
+                    # `KeyError: 'question'` this fix was written for.
+                    "question": raw_question,
                     "ability": "fact-reasoning",
                     "reward_model": {
                         "style": "rule",
@@ -99,7 +108,18 @@ if __name__ == '__main__':
 
             return process_fn
 
-        test_dataset = test_dataset.map(function=make_map_fn('test'), with_indices=True)
+        # remove_columns: without it, each per-source dataset's original
+        # (wildly different) raw schema survives alongside the new fields --
+        # popqa's knowledge-triple columns (subj/prop/obj/...) vs.
+        # hotpotqa/musique's multi-hop columns (supporting_facts/context/
+        # question_decomposition/...) -- which makes concatenate_datasets
+        # below fail with "struct fields don't match or are in the wrong
+        # order" across the 7 sub-datasets. Confirmed: this patch is needed
+        # regardless of this repo's Alliance-specific fixes -- it's a
+        # pre-existing bug in AgentGym's own vendored script.
+        test_dataset = test_dataset.map(
+            function=make_map_fn('test'), with_indices=True, remove_columns=test_dataset.column_names
+        )
         all_dataset.append(test_dataset)
 
     local_dir = args.local_dir

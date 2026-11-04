@@ -5,7 +5,14 @@ description = ""
 authors = [
     {name = "zsxmwjz", email = "13816862266@163.com"},
 ]
-dependencies = ["opencv-python-headless", "gym", "fastapi", "uvicorn"]
+# Patched from upstream: dropped opencv-python-headless. It's never actually
+# imported anywhere in this package's own source (grepped -- confirmed, not
+# guessed); likely copy-pasted from agentenv_babyai's pyproject.toml, which
+# DOES use cv2 for its render() method. Keeping it here just adds an unused
+# dependency that collides with this cluster's Alliance-wheelhouse dummy-wheel
+# placeholder for opencv (a deliberately-broken sdist pip's resolver sometimes
+# backtracks into even when a safe stub wheel also exists for the same name).
+dependencies = ["gym", "fastapi", "uvicorn"]
 requires-python = "~=3.9"
 readme = "README.md"
 license = {text = "MIT"}

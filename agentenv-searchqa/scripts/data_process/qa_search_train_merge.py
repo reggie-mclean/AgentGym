@@ -64,6 +64,7 @@ if __name__ == '__main__':
                 example['question'] = example['question'].strip()
                 if example['question'][-1] != '?':
                     example['question'] += '?'
+                raw_question = example['question']
                 question = make_prefix(example, template_type=args.template_type)
                 solution = {
                     "target": example['golden_answers'],
@@ -75,6 +76,11 @@ if __name__ == '__main__':
                         "role": "user",
                         "content": question,
                     }],
+                    # Raw question text -- see qa_search_test_merge.py's
+                    # comment on the same pattern: env_wrapper.py's
+                    # observation() needs this bare field, not the wrapped
+                    # prompt above.
+                    "question": raw_question,
                     "ability": "fact-reasoning",
                     "reward_model": {
                         "style": "rule",
@@ -89,7 +95,14 @@ if __name__ == '__main__':
 
             return process_fn
 
-        train_dataset = train_dataset.map(function=make_map_fn('train'), with_indices=True)
+        # remove_columns: see qa_search_test_merge.py's comment on the same
+        # pattern -- nq+hotpotqa happened to concatenate fine without this,
+        # but leaving each source's raw schema in place is fragile (not
+        # guaranteed to stay compatible) and inconsistent with the test
+        # script's own need for this fix.
+        train_dataset = train_dataset.map(
+            function=make_map_fn('train'), with_indices=True, remove_columns=train_dataset.column_names
+        )
         all_dataset.append(train_dataset)
 
     local_dir = args.local_dir
