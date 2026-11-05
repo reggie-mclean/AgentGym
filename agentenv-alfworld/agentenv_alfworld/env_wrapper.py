@@ -167,6 +167,32 @@ class ALFWorld_Wrapper:
             self._check_id(idx, True)
             self.env[idx].game_files = [self.games[game]]
             self.env[idx].num_games = 1
+            # Close the PREVIOUS TextworldBatchGymEnv for this slot before
+            # replacing it. init_env() builds a brand-new one every reset
+            # (not ideal -- TextworldBatchGymEnv.reset() itself reuses one
+            # object across games via close()-then-load(), which is the
+            # library's own intended lifecycle; AgentGym's wrapper never
+            # adopted that pattern) -- but at minimum, silently overwriting
+            # self.env_init[idx] without calling .close() on the old value
+            # first leaks whatever close() is responsible for releasing
+            # (SyncBatchEnv/GenericEnvironment/TextWorld's own parsed-
+            # grammar and game-engine state -- not plain Python objects
+            # the GC necessarily reclaims on its own). Strong suspect, not
+            # yet empirically confirmed to be THE leak: unlike BabyAI/
+            # TextCraft (in-process, no per-reset native-object churn at
+            # all), every AlfWorld reset churns through this exact
+            # construct-without-closing pattern, and a real AlfWorld
+            # training run (job 729) is the first run in this repo to hit
+            # a sustained host-memory climb ending in an oom_kill. The
+            # free-list above only fixed the OTHER half of this (never
+            # creating a NEW idx slot's SingleAlfredTWEnv past the first
+            # time) -- this is the episode-level analogue of that bug.
+            old_env_init = self.env_init.get(idx)
+            if old_env_init is not None:
+                try:
+                    old_env_init.close()
+                except Exception:
+                    pass
             # init_env() is TextWorld parsing/compiling this specific
             # .tw-pddl game file -- the actual bottleneck (confirmed: this
             # is what every timed-out reset_episode call was blocked on).
