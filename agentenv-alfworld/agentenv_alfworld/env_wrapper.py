@@ -1,3 +1,4 @@
+import gc
 import os
 import json
 import threading
@@ -167,40 +168,68 @@ class ALFWorld_Wrapper:
             self._check_id(idx, True)
             self.env[idx].game_files = [self.games[game]]
             self.env[idx].num_games = 1
-            # Close the PREVIOUS TextworldBatchGymEnv for this slot before
-            # replacing it. init_env() builds a brand-new one every reset
-            # (not ideal -- TextworldBatchGymEnv.reset() itself reuses one
-            # object across games via close()-then-load(), which is the
-            # library's own intended lifecycle; AgentGym's wrapper never
-            # adopted that pattern) -- but at minimum, silently overwriting
-            # self.env_init[idx] without calling .close() on the old value
-            # first leaks whatever close() is responsible for releasing
-            # (SyncBatchEnv/GenericEnvironment/TextWorld's own parsed-
-            # grammar and game-engine state -- not plain Python objects
-            # the GC necessarily reclaims on its own). Strong suspect, not
-            # yet empirically confirmed to be THE leak: unlike BabyAI/
-            # TextCraft (in-process, no per-reset native-object churn at
-            # all), every AlfWorld reset churns through this exact
-            # construct-without-closing pattern, and a real AlfWorld
-            # training run (job 729) is the first run in this repo to hit
-            # a sustained host-memory climb ending in an oom_kill. The
-            # free-list above only fixed the OTHER half of this (never
-            # creating a NEW idx slot's SingleAlfredTWEnv past the first
-            # time) -- this is the episode-level analogue of that bug.
-            old_env_init = self.env_init.get(idx)
-            if old_env_init is not None:
-                try:
-                    old_env_init.close()
-                except Exception:
-                    pass
+            # REAL fix, not just mitigation, for the sustained per-shard
+            # native-level RSS leak confirmed this session (scripts/
+            # stress_test_alfworld_sidecar.py's gc-object-type delta
+            # tracing ruled out Python-level objects -- gc_object_count
+            # stayed flat even as RSS kept climbing ~4MB/episode;
+            # smaps_rollup showed the growth as Anonymous/native-heap
+            # pages; malloc_trim(0) recovered under 1% of it, ruling out
+            # "just unreturned glibc arena space"): reuse the SAME
+            # TextworldBatchGymEnv instance across every episode on this
+            # slot instead of reconstructing the whole SyncBatchEnv/
+            # GenericEnvironment object graph via init_env()
+            # (register_games()+make()) on every single reset.
+            # TextworldBatchGymEnv.reset() (textworld/gym/envs/
+            # textworld_batch.py) already does close()-then-load() on its
+            # OWN underlying env objects when cycling to a new game --
+            # confirmed by direct source read of textworld/envs/batch/
+            # batch_env.py's SyncBatchEnv: close() releases each wrapped
+            # GenericEnvironment's current game state without discarding
+            # the object, load() reopens it with a new game. This is the
+            # library's own intended lifecycle; constructing a brand-new
+            # instance every reset (the previous code here) bypassed that
+            # reuse entirely and is the actual root cause.
+            #
             # init_env() is TextWorld parsing/compiling this specific
             # .tw-pddl game file -- the actual bottleneck (confirmed: this
             # is what every timed-out reset_episode call was blocked on).
             # Serialize it so concurrent requests queue instead of racing
             # for the GIL, which only makes each one slower.
             with self._reset_lock:
-                self.env_init[idx] = self.env[idx].init_env(batch_size=1)
-            ob, info = self.env_init[idx].reset()
+                gym_env = self.env_init.get(idx)
+                if gym_env is None:
+                    # First reset for this slot only: construct once via
+                    # the normal init_env() path. mementos/registry
+                    # clearing (see below) only matters here, since this is
+                    # now the ONLY place register_games()/make() still run
+                    # -- their growth is bounded by peak concurrent slots
+                    # per shard instead of total episode count.
+                    try:
+                        import mementos.core as _mementos_core
+                        _mementos_core._memento_cache.clear()
+                    except Exception:
+                        pass
+                    try:
+                        import textworld.gym.utils as _tw_gym_utils
+                        _tw_gym_utils.registry.clear()
+                    except Exception:
+                        pass
+                    gym_env = self.env[idx].init_env(batch_size=1)
+                    self.env_init[idx] = gym_env
+                else:
+                    # Every subsequent reset on this slot: point the
+                    # EXISTING instance's own game pool at the one new game
+                    # and rebuild its iterator -- TextworldBatchGymEnv.
+                    # seed() just redoes the shuffled cycle over
+                    # self.gamefiles (same mechanism __init__ uses), it
+                    # does not touch self.batch_env -- then let its own
+                    # .reset() below do the close()+load()+reset() cycle on
+                    # the SAME underlying objects.
+                    gym_env.gamefiles = [self.games[game]]
+                    gym_env.seed(1234)
+                gc.collect()
+                ob, info = gym_env.reset()
             ob = "\n".join(ob[0].split("\n\n")[1:])
             available_actions = info.get("admissible_commands", [[]])[0]
             payload = {
